@@ -1119,7 +1119,7 @@ Generate full Hirec form payload JSON."""
         raise HTTPException(status_code=500, detail=str(e))
 
 
-RUN_TIMEOUT_SECONDS = 180
+RUN_TIMEOUT_SECONDS = 360
 
 def _run_automation(payload: HirecFillRequest, events: queue.Queue):
     """

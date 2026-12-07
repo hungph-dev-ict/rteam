@@ -28,6 +28,8 @@ function esc(id) {
 }
 
 const FIELD_TIMEOUT = 3000;
+// The Hirec app is heavy: on a 0.1 CPU server it can take well over 20s to appear
+const PAGE_TIMEOUT = Number(process.env.HIREC_PAGE_TIMEOUT_MS) || 90000;
 const normalize = (text) => String(text).replace(/\s+/g, '').toLowerCase();
 const firstLine = (err) => err.message.replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0];
 const siteOf = (url) => new URL(url).hostname.split('.').slice(-2).join('.');
@@ -111,6 +113,23 @@ const FEEDBACK_FORM_MAP = {
 };
 
 /** Picks the feedback form. Filling the wrong form would corrupt the draft, so failure stops the run. */
+/** Says where the browser got stuck, so the user is not sent after the wrong cause. */
+async function whyNoForm(page) {
+  const { hostname, pathname } = new URL(page.url());
+  const body = await page.locator('body').innerText({ timeout: 5000 }).catch(() => '');
+  const text = body.replace(/\s+/g, ' ').trim();
+  process.stderr.write(`[hirec_runner] Stuck at ${hostname}${pathname}. Page text: ${text.slice(0, 300) || '(empty)'}\n`);
+
+  if (hostname === 'auth.hirec.vn') {
+    return 'Hirec asked you to sign in: the cookies are missing, wrong or expired. Copy idsrv and idsrv.session again.';
+  }
+  const waited = Math.round(PAGE_TIMEOUT / 1000);
+  if (text.length < 40) {
+    return `The Hirec page was still blank or loading after ${waited}s (at ${hostname}). The server may be too slow: try again.`;
+  }
+  return `The page loaded but has no feedback form after ${waited}s (at ${hostname}${pathname}). Check the URL and your access; the technical log shows what the page said.`;
+}
+
 async function selectForm(page, label) {
   const selected = page.locator('.ant-select-selection-item').first();
   const current = async () => (await selected.count()) ? selected.getAttribute('title') : null;
@@ -212,7 +231,7 @@ async function run(config) {
 
     phase('navigating', 'Opening the Hirec page...');
     try {
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
     } catch (err) {
       throw new Error(`Could not open the page: ${firstLine(err)}`);
     }
@@ -220,11 +239,9 @@ async function run(config) {
     // A signed-in session may bounce through auth.hirec.vn before the form renders,
     // so wait for the form itself and only then decide why it is missing.
     try {
-      await page.locator('.ant-select-selector').first().waitFor({ state: 'visible', timeout: 20000 });
+      await page.locator('.ant-select-selector').first().waitFor({ state: 'visible', timeout: PAGE_TIMEOUT });
     } catch {
-      throw new Error(new URL(page.url()).hostname === 'auth.hirec.vn'
-        ? 'Hirec asked you to sign in: the cookies are missing, wrong or expired. Copy idsrv and idsrv.session again.'
-        : 'The feedback form did not appear. Check the Hirec form URL.');
+      throw new Error(await whyNoForm(page));
     }
     await page.waitForTimeout(500);
     const currentUrl = page.url();

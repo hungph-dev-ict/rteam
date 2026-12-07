@@ -49,7 +49,7 @@ Providers in `models/` register with `@register_provider` and must also be impor
 `app/main.py` spawns `node` scripts in `files/`, passing JSON config on stdin and reading one JSON result from stdout:
 
 - `parse_form_url.js` scrapes a live form's structure (its endpoint is parked).
-- `hirec_runner.js` fills the form. All logging goes to stderr; lines prefixed `[PROGRESS]` are JSON events that `/api/automation/hirec-fill-stream` relays to the UI as SSE. Each run has its own server thread (180s watchdog), so it finishes and is recorded even if the client disconnects. `success` means every task filled and Hirec accepted the draft save; keep it strict.
+- `hirec_runner.js` fills the form. All logging goes to stderr; lines prefixed `[PROGRESS]` are JSON events that `/api/automation/hirec-fill-stream` relays to the UI as SSE. Each run has its own server thread (360s watchdog), so it finishes and is recorded even if the client disconnects. `success` means every task filled and Hirec accepted the draft save; keep it strict.
 
 `data/automation/form_structure_{ba,pm,se}.json` describes each form. Element tag and ID suffix decide the field type (`DIV` ending `_choose` = rating with a reason, `TEXTAREA` not ending `_Reason` = free text), and this interpretation is repeated in `hirec-generate`, `validate-json` and `frontend/src/payload.js` (the runner only looks fields up by ID). Hirec requires reasons and free text of at least 20 characters. Run history is a JSON file (`data/automation/run_history.json`, last 50), not SQLite.
 

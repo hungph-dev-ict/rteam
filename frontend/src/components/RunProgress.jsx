@@ -30,7 +30,7 @@ export default function RunProgress({ events, elapsed, formType }) {
     <section className="card" aria-live="polite">
       <div className="row between">
         <h2>Filling Form {formType}…</h2>
-        <span className="muted">{elapsed}s (stops at 180s)</span>
+        <span className="muted">{elapsed}s (stops at 360s)</span>
       </div>
 
       <ol className="stages">
