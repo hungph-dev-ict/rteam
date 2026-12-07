@@ -22,9 +22,10 @@ class GoogleProvider(BaseLLMProvider):
 
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/{self.model}"
-            f":generateContent?key={self.api_key}"
+            ":generateContent"
         )
-        headers = {"Content-Type": "application/json"}
+        # Key goes in a header: a URL would end up in error messages and logs
+        headers = {"Content-Type": "application/json", "x-goog-api-key": self.api_key}
 
         # Build contents array
         contents = []

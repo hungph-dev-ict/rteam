@@ -27,47 +27,67 @@ function esc(id) {
   return id.replace(/["\\\n\r]/g, '\\$&');
 }
 
+const FIELD_TIMEOUT = 3000;
+const normalize = (text) => String(text).replace(/\s+/g, '').toLowerCase();
+const firstLine = (err) => err.message.replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0];
+const siteOf = (url) => new URL(url).hostname.split('.').slice(-2).join('.');
+
+/** Waits briefly for a field, and says so in plain words when the form does not have it. */
+async function need(locator, what) {
+  try {
+    await locator.first().waitFor({ state: 'attached', timeout: FIELD_TIMEOUT });
+  } catch {
+    throw new Error(`${what} was not found on the form`);
+  }
+  return locator.first();
+}
+
+const isEmpty = (v) => v === undefined || v === null || v === '';
+
 /**
- * Load form structure JSON for the given form_type (BA/PM/SE).
- * Returns Sets of element IDs grouped by their tag type:
- *   - textInputIds:          IDs of <input> elements (tag === 'INPUT')
- *   - standaloneTextareaIds: IDs of standalone <textarea> elements (tag === 'TEXTAREA')
- *   - radioGroupIds:         IDs of radio group containers (tag === 'DIV')
- *
- * Falls back to empty Sets if the schema file is not found or form_type is missing,
- * so the runner can still attempt to fill using the legacy heuristic path.
+ * Turns the payload into one task per thing to fill, so a failing rating does not
+ * also drop its reason. Empty values are skipped: the draft keeps what it holds.
  */
-function loadFormSchema(form_type) {
-  const empty = { textInputIds: new Set(), standaloneTextareaIds: new Set(), radioGroupIds: new Set() };
-  if (!form_type) return empty;
+function buildTasks(page, payload) {
+  const tasks = [];
+  for (const [key, value] of Object.entries(payload)) {
+    const base = esc(key.replace(/_+$/, ''));
 
-  const ft = String(form_type).toLowerCase();
-  // Schema files live two levels up from files/ → project root/data/automation/
-  const schemaPath = require('path').join(__dirname, '..', 'data', 'automation', `form_structure_${ft}.json`);
-
-  if (!fs.existsSync(schemaPath)) {
-    process.stderr.write(`[hirec_runner] ⚠️ Schema not found: ${schemaPath}, falling back to heuristic mode.\n`);
-    return empty;
+    if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
+      if (!isEmpty(value.value)) {
+        tasks.push({
+          field: key, kind: 'rating', value: value.value,
+          run: async () => {
+            const group = await need(page.locator(`[id="${base}_choose"], [id="${base}__choose"]`), 'This rating');
+            const options = await group.locator('input').evaluateAll((els) => els.map((el) => el.value));
+            const index = options.findIndex((o) => normalize(o) === normalize(value.value));
+            if (index < 0) throw new Error(`"${value.value}" is not an option of this rating`);
+            await group.locator('input').nth(index).check();
+          },
+        });
+      }
+      if (!isEmpty(value.reason)) {
+        tasks.push({
+          field: key, kind: 'reason',
+          run: async () => {
+            const box = await need(page.locator(`textarea[id="${base}_Reason"], textarea[id="${base}__Reason"]`), 'The reason box');
+            await box.fill(String(value.reason));
+          },
+        });
+      }
+    } else if (!isEmpty(value)) {
+      tasks.push({
+        field: key, kind: 'text',
+        run: async () => {
+          if (typeof value === 'object') throw new Error('Unsupported value: expected text or {value, reason}');
+          const ids = [key, `${key}_`, `${key}__`].map(esc);
+          const box = await need(page.locator(ids.map((id) => `textarea[id="${id}"], input[id="${id}"]`).join(', ')), 'This text box');
+          await box.fill(String(value));
+        },
+      });
+    }
   }
-
-  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf-8'));
-  const textInputIds = new Set();
-  const standaloneTextareaIds = new Set();
-  const radioGroupIds = new Set();
-
-  for (const el of (schema.elements || [])) {
-    const tag = (el.tag || '').toUpperCase();
-    const id = el.id || '';
-    if (tag === 'INPUT') textInputIds.add(id);
-    else if (tag === 'TEXTAREA') standaloneTextareaIds.add(id);
-    else if (tag === 'DIV') radioGroupIds.add(id);
-  }
-
-  process.stderr.write(
-    `[hirec_runner] Loaded schema "${ft}": ${textInputIds.size} inputs, ` +
-    `${standaloneTextareaIds.size} textareas, ${radioGroupIds.size} radio groups.\n`
-  );
-  return { textInputIds, standaloneTextareaIds, radioGroupIds };
+  return tasks;
 }
 
 // Mapping form_type → Feedback Form option title on Hirec
@@ -77,13 +97,54 @@ const FEEDBACK_FORM_MAP = {
   'SE': 'FJP_InterviewChecklist_v1.1_Front_SE',
 };
 
+/** Picks the feedback form. Filling the wrong form would corrupt the draft, so failure stops the run. */
+async function selectForm(page, label) {
+  const selected = page.locator('.ant-select-selection-item').first();
+  const current = async () => (await selected.count()) ? selected.getAttribute('title') : null;
+  if (await current() === label) return;
+
+  try {
+    await page.locator('.ant-select-selector').first().click();
+    // The dropdown uses virtual scroll: type to filter so the option gets rendered
+    await page.keyboard.type('FJP', { delay: 80 });
+    await page.locator(`.ant-select-item-option[title="${label}"]`).click({ timeout: 8000 });
+    await page.waitForTimeout(1500);
+  } catch (err) {
+    throw new Error(`Could not select "${label}" in the Feedback Form list: ${firstLine(err)}`);
+  }
+  if (await current() !== label) throw new Error(`The Feedback Form list did not switch to "${label}".`);
+}
+
+/** Clicks "Save draft" and returns why it failed, or null when Hirec accepted it. */
+async function saveDraft(page, pageUrl) {
+  try {
+    const button = page.locator('button:has-text("Save draft"), button:has-text("Lưu nháp")').first();
+    if (await button.count() === 0) return 'the "Save draft" button was not found';
+
+    const request = page.waitForResponse(
+      (r) => ['POST', 'PUT', 'PATCH'].includes(r.request().method()) && siteOf(r.url()) === siteOf(pageUrl),
+      { timeout: 15000 },
+    ).catch(() => null);
+    await button.click();
+    const response = await request;
+    if (!response) return 'Hirec sent no save request after the click';
+    if (!response.ok()) return `Hirec rejected the save (HTTP ${response.status()})`;
+
+    await page.waitForTimeout(1500);
+    const alert = page.locator('.ant-message-error, .ant-notification-notice-error, .ant-form-item-explain-error').first();
+    if (await alert.isVisible()) return `Hirec showed an error: ${(await alert.innerText()).trim()}`;
+    return null;
+  } catch (err) {
+    return firstLine(err);
+  }
+}
+
 async function run(config) {
   const { url, payload = {}, cookies: cookieValues = {}, form_type } = config;
 
-  // Build field-type lookup from form_structure JSON (dynamic, not hardcoded)
-  const { textInputIds, standaloneTextareaIds, radioGroupIds } = loadFormSchema(form_type);
-
   if (!url) throw new Error('Missing required field: url');
+  const formLabel = FEEDBACK_FORM_MAP[String(form_type).toUpperCase()];
+  if (!formLabel) throw new Error(`Unknown form type: ${form_type}`);
 
   const cookies = [
     {
@@ -103,231 +164,110 @@ async function run(config) {
     },
   ];
 
-  // Calculate total expected fields for progress tracking
-  const totalFields = Object.entries(payload).reduce((sum, [, v]) => {
-    if (typeof v === 'object' && v !== null) {
-      let c = 0;
-      if (v.value != null) c++;
-      if (v.reason) c++;
-      return sum + c;
-    }
-    return sum + 1;
-  }, 0);
+  const phase = (name, message, extra = {}) => {
+    progress({ type: 'phase', phase: name, message, ...extra });
+    process.stderr.write(`[hirec_runner] ${message}\n`);
+  };
 
-  progress({ type: 'phase', phase: 'launching', message: 'Launching Chromium (headless)...', totalFields });
-  process.stderr.write('[hirec_runner] Launching Chromium (headless)...\n');
-  const browser = await chromium.launch({
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--single-process',
-      '--no-zygote',
-    ],
-  });
+  phase('launching', 'Starting the browser...');
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+        '--single-process',
+        '--no-zygote',
+      ],
+    });
+  } catch (err) {
+    throw new Error(`Could not start the browser: ${firstLine(err)}`);
+  }
 
   try {
     const context = await browser.newContext({ ignoreHTTPSErrors: true });
-
-    if (cookies.some(c => c.value)) {
-      await context.addCookies(cookies);
-    }
+    const usableCookies = cookies.filter((c) => c.value);
+    if (usableCookies.length) await context.addCookies(usableCookies);
 
     const page = await context.newPage();
 
-    // Block non-essential heavy resources to speed up page loading by 5x
-    await page.route('**/*.{png,jpg,jpeg,gif,svg,woff,woff2,ttf,otf,mp4,webm}', route => route.abort());
+    // Block non-essential heavy resources to speed up page loading
+    await page.route('**/*.{png,jpg,jpeg,gif,svg,woff,woff2,ttf,otf,mp4,webm}', (route) => route.abort());
 
-    progress({ type: 'phase', phase: 'navigating', message: 'Navigating to form...' });
-    process.stderr.write('[hirec_runner] Navigating to form...\n');
-    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
-
+    phase('navigating', 'Opening the Hirec page...');
     try {
-      await page.waitForLoadState('networkidle', { timeout: 3000 });
+      await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 25000 });
+    } catch (err) {
+      throw new Error(`Could not open the page: ${firstLine(err)}`);
+    }
+
+    // A signed-in session may bounce through auth.hirec.vn before the form renders,
+    // so wait for the form itself and only then decide why it is missing.
+    try {
+      await page.locator('.ant-select-selector').first().waitFor({ state: 'visible', timeout: 20000 });
     } catch {
-      process.stderr.write('[hirec_runner] networkidle timeout, continuing...\n');
+      throw new Error(new URL(page.url()).hostname === 'auth.hirec.vn'
+        ? 'Hirec asked you to sign in: the cookies are missing, wrong or expired. Copy idsrv and idsrv.session again.'
+        : 'The feedback form did not appear. Check the Hirec form URL.');
     }
     await page.waitForTimeout(500);
-
     const currentUrl = page.url();
-    process.stderr.write(`[hirec_runner] URL: ${currentUrl}\n`);
 
-    // ── Select Feedback Form dropdown based on form_type ──────────────────────
-    const formLabel = form_type ? FEEDBACK_FORM_MAP[String(form_type).toUpperCase()] : null;
-    if (formLabel) {
-      progress({ type: 'phase', phase: 'selecting_form', message: `Selecting Feedback Form: "${formLabel}"...` });
-      process.stderr.write(`[hirec_runner] Selecting Feedback Form: "${formLabel}"...\n`);
-      try {
-        // Check current selected form via DOM
-        const currentSelected = await page.evaluate(() => {
-          const item = document.querySelector('.ant-select-selection-item');
-          return item ? item.getAttribute('title') : null;
-        });
-        process.stderr.write(`[hirec_runner] Current selected form: "${currentSelected}"\n`);
+    phase('selecting_form', `Selecting ${formLabel}...`);
+    await selectForm(page, formLabel);
 
-        if (currentSelected === formLabel) {
-          process.stderr.write(`[hirec_runner] ✅ Form already selected, skipping.\n`);
-        } else {
-          // Click to open the Ant Design searchable Select dropdown
-          const selectTrigger = page.locator('.ant-select-selector').first();
-          await selectTrigger.waitFor({ state: 'visible', timeout: 10000 });
-          await selectTrigger.click();
-          await page.waitForTimeout(500);
-
-          // Dropdown uses virtual scroll — must type to filter so target option is rendered.
-          // Use keyboard.type() (not fill) to fire proper React synthetic events.
-          await page.keyboard.type('FJP', { delay: 80 });
-          await page.waitForTimeout(700);
-
-          // Click the target option once it's visible in the filtered list
-          const option = page.locator(`.ant-select-item-option[title="${formLabel}"]`);
-          await option.waitFor({ state: 'visible', timeout: 8000 });
-          await option.click();
-
-          process.stderr.write(`[hirec_runner] ✅ Selected "${formLabel}", waiting for form re-render...\n`);
-          await page.waitForTimeout(1500);
-        }
-      } catch (selErr) {
-        process.stderr.write(`[hirec_runner] ⚠️ Could not select Feedback Form "${formLabel}": ${selErr.message.split('\n')[0]}\n`);
-      }
-    } else {
-      process.stderr.write('[hirec_runner] No form_type provided or unrecognized type, skipping Feedback Form selection.\n');
-    }
-    // ─────────────────────────────────────────────────────────────────────────
-
-
-    progress({ type: 'phase', phase: 'filling', message: `Filling ${totalFields} fields...` });
+    page.setDefaultTimeout(FIELD_TIMEOUT);
+    const tasks = buildTasks(page, payload);
+    const total = tasks.length;
     let filled = 0;
     const errors = [];
+    phase('filling', `Filling ${total} fields...`, { total });
 
-    for (const [key, value] of Object.entries(payload)) {
+    for (const { field, kind, value, run: fillOne } of tasks) {
+      const label = kind === 'text' ? field : `${field} (${kind})`;
       try {
-        // Plain text inputs — derived from schema (tag === 'INPUT')
-        if (textInputIds.has(key)) {
-          const el = page.locator(`input[id="${esc(key)}"]`);
-          await el.scrollIntoViewIfNeeded();
-          await el.fill(String(value));
-          filled++;
-          progress({ type: 'field', field: key, kind: 'text', status: 'ok', filled, total: totalFields });
-          process.stderr.write(`  ✅ [text] "${key}"\n`);
-          continue;
-        }
-
-        // Standalone textareas — derived from schema (tag === 'TEXTAREA')
-        // Schema stores IDs with trailing underscore for Conclusion_ and Note_.
-        // The payload key may or may not include the underscore, so we check both.
-        const textareaIdExact = key;          // e.g. "Conclusion_"
-        const textareaIdTrailing = `${key}_`;    // e.g. "Conclusion" → "Conclusion_"
-        if (standaloneTextareaIds.has(textareaIdExact) || standaloneTextareaIds.has(textareaIdTrailing)) {
-          const resolvedId = standaloneTextareaIds.has(textareaIdExact) ? textareaIdExact : textareaIdTrailing;
-          const el = page.locator(`textarea[id="${esc(resolvedId)}"]`);
-          await el.scrollIntoViewIfNeeded();
-          await el.fill(String(value));
-          filled++;
-          progress({ type: 'field', field: key, kind: 'textarea', status: 'ok', filled, total: totalFields });
-          process.stderr.write(`  ✅ [textarea] "${key}" → id="${resolvedId}"\n`);
-          continue;
-        }
-
-        // Fallback for string input/textarea if schema is empty or doesn't list the field ID
-        if (typeof value === 'string') {
-          const candidateIds = [key, `${key}_`, `${key}__`].map(esc);
-          let handled = false;
-          for (const candId of candidateIds) {
-            const loc = page.locator(`textarea[id="${candId}"], input[id="${candId}"]`).first();
-            if (await loc.count() > 0) {
-              await loc.scrollIntoViewIfNeeded();
-              await loc.fill(String(value));
-              filled++;
-              progress({ type: 'field', field: key, kind: 'string_fallback', status: 'ok', filled, total: totalFields });
-              process.stderr.write(`  ✅ [string fallback] "${key}" → id="${candId}"\n`);
-              handled = true;
-              break;
-            }
-          }
-          if (handled) continue;
-        }
-
-        // Radio + Reason pair (DIV tag in schema, or object value as fallback)
-        if (typeof value === 'object' && value !== null) {
-          const { value: radioValue, reason } = value;
-
-          // Derive group container ID and reason textarea ID from the schema.
-          // Schema stores IDs like "Japanese_Listening_choose" (DIV) and
-          // "Japanese_Listening_Reason" (TEXTAREA). The payload key passed from
-          // the LLM is the "base" key, e.g. "Japanese_Listening".
-          // We first try to find a matching DIV id in the schema by looking up
-          // "<key>_choose" or "<key>__choose"; if the schema is empty we fall
-          // back to the same heuristic as before.
-          const cleanKeyName = key.replace(/_$/, '');
-          const groupIdUnder = `${cleanKeyName}_choose`;
-          const groupIdDouble = `${cleanKeyName}__choose`;
-          const groupId = radioGroupIds.has(groupIdUnder) ? groupIdUnder
-            : radioGroupIds.has(groupIdDouble) ? groupIdDouble
-              : cleanKeyName.includes('_') ? groupIdUnder   // heuristic fallback
-                : groupIdDouble;
-
-          const reasonIdUnder = `${cleanKeyName}_Reason`;
-          const reasonIdDouble = `${cleanKeyName}__Reason`;
-          const reasonId = standaloneTextareaIds.has(reasonIdUnder) ? reasonIdUnder
-            : standaloneTextareaIds.has(reasonIdDouble) ? reasonIdDouble
-              : cleanKeyName.includes('_') ? reasonIdUnder  // heuristic fallback
-                : reasonIdDouble;
-
-          if (radioValue != null) {
-            const radio = page.locator(`[id="${esc(groupId)}"] input[value="${esc(String(radioValue))}"]`);
-            await radio.scrollIntoViewIfNeeded();
-            await radio.click();
-            filled++;
-            progress({ type: 'field', field: key, kind: 'radio', status: 'ok', filled, total: totalFields, value: radioValue });
-            process.stderr.write(`  ✅ [radio] "${key}" → "${radioValue}"\n`);
-          }
-
-          if (reason) {
-            const textarea = page.locator(`textarea[id="${esc(reasonId)}"]`);
-            await textarea.scrollIntoViewIfNeeded();
-            await textarea.fill(String(reason));
-            filled++;
-            progress({ type: 'field', field: key, kind: 'reason', status: 'ok', filled, total: totalFields });
-            process.stderr.write(`  ✅ [reason] "${key}"\n`);
-          }
-        }
+        await fillOne();
+        filled++;
+        progress({ type: 'field', field, kind, value, status: 'ok', filled, failed: errors.length, total });
+        process.stderr.write(`  ok    ${label}\n`);
       } catch (err) {
-        const errMsg = err.message.split('\n')[0];
-        progress({ type: 'field', field: key, kind: 'unknown', status: 'error', filled, total: totalFields, error: errMsg });
-        process.stderr.write(`  ❌ [error] "${key}": ${errMsg}\n`);
-        errors.push({ field: key, error: errMsg });
+        const error = firstLine(err);
+        errors.push({ field: label, error });
+        progress({ type: 'field', field, kind, status: 'error', error, filled, failed: errors.length, total });
+        process.stderr.write(`  FAIL  ${label}: ${error}\n`);
       }
     }
 
-    // Try Save Draft
-    progress({ type: 'phase', phase: 'saving', message: 'Saving draft...' });
-    try {
-      const saveDraft = page.locator('button:has-text("Save draft"), button:has-text("Lưu nháp")').first();
-      if (await saveDraft.count() > 0) {
-        await saveDraft.scrollIntoViewIfNeeded();
-        await saveDraft.click();
-        await page.waitForTimeout(2000);
-        progress({ type: 'phase', phase: 'saved', message: 'Draft saved!' });
-        process.stderr.write('[hirec_runner] Clicked Save Draft\n');
-      }
-    } catch (e) {
-      process.stderr.write(`[hirec_runner] Save draft: ${e.message.split('\n')[0]}\n`);
+    // Save even after field errors, so the fields that did go in are kept
+    let saveError = null;
+    if (filled > 0) {
+      phase('saving', 'Saving the draft...');
+      saveError = await saveDraft(page, currentUrl);
+      if (saveError) process.stderr.write(`[hirec_runner] Save draft failed: ${saveError}\n`);
+      else phase('saved', 'Draft saved.');
     }
 
-    await browser.close();
+    const problems = [];
+    if (filled === 0) problems.push('nothing was filled, so no draft was saved');
+    if (errors.length > 0) problems.push(`${errors.length} field(s) failed`);
+    if (saveError) problems.push(`the draft was not saved: ${saveError}`);
+
     return {
-      success: true,
-      message: `Filled: ${filled} fields, Errors: ${errors.length}`,
+      success: problems.length === 0,
+      message: problems.length === 0
+        ? `Filled ${filled} fields and saved the draft.`
+        : `Filled ${filled} of ${total} fields; ${problems.join('; ')}.`,
       filled,
+      total,
       errors,
+      draftSaved: filled > 0 && !saveError,
       finalUrl: currentUrl,
     };
-  } catch (err) {
+  } finally {
     await browser.close();
-    throw err;
   }
 }
 
@@ -348,6 +288,6 @@ async function main() {
 }
 
 main().catch(err => {
-  process.stdout.write(JSON.stringify({ success: false, error: err.message }) + '\n');
+  process.stdout.write(JSON.stringify({ success: false, error: firstLine(err) }) + '\n');
   process.exit(1);
 });

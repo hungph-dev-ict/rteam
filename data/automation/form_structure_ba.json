@@ -1,7 +1,7 @@
 {
   "form_type": "BA",
   "label": "Business Analyst",
-  "updated_at": "2026-08-19T23:40:40.062Z",
+  "updated_at": "2026-12-07T00:00:00.000Z",
   "elements": [
     {
       "tag": "DIV",
@@ -534,6 +534,26 @@
     {
       "tag": "TEXTAREA",
       "id": "Soft Skill_Ability to handle pressure at work_Reason",
+      "childInputs": []
+    },
+    {
+      "tag": "INPUT",
+      "id": "Plus point_Working location",
+      "childInputs": []
+    },
+    {
+      "tag": "INPUT",
+      "id": "Plus point_Experience of working in FSOFT (year)",
+      "childInputs": []
+    },
+    {
+      "tag": "INPUT",
+      "id": "Plus point_Valuable skill",
+      "childInputs": []
+    },
+    {
+      "tag": "INPUT",
+      "id": "Job rank Assessed_BA",
       "childInputs": []
     },
     {
