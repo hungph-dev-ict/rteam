@@ -45,6 +45,19 @@ async function need(locator, what) {
 const isEmpty = (v) => v === undefined || v === null || v === '';
 
 /**
+ * Checks a radio. A mouse-like check() can time out on a slow server (it waits for the
+ * page to settle), so fall back to clicking the element itself, then confirm it took.
+ */
+async function select(radio) {
+  try {
+    await radio.check();
+  } catch {
+    await radio.evaluate((el) => el.click());
+    if (!await radio.isChecked()) throw new Error('The option was clicked but Hirec did not select it');
+  }
+}
+
+/**
  * Turns the payload into one task per thing to fill, so a failing rating does not
  * also drop its reason. Empty values are skipped: the draft keeps what it holds.
  */
@@ -62,7 +75,7 @@ function buildTasks(page, payload) {
             const options = await group.locator('input').evaluateAll((els) => els.map((el) => el.value));
             const index = options.findIndex((o) => normalize(o) === normalize(value.value));
             if (index < 0) throw new Error(`"${value.value}" is not an option of this rating`);
-            await group.locator('input').nth(index).check();
+            await select(group.locator('input').nth(index));
           },
         });
       }
